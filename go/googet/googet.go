@@ -33,6 +33,10 @@ var (
 	funcExec = helpers.Exec
 )
 
+// packageVersionRe matches a GooGet package version token in
+// `<semver>[-prerelease][+build]@<release>` format from `googet installed` output.
+var packageVersionRe = regexp.MustCompile(`(?m)\s([0-9]+(?:\.[0-9]+)*(?:[-+][0-9A-Za-z.-]+)*@[0-9]+)[ \t]*\r?$`)
+
 // Config provides the ability to customize GooGet behavior.
 type Config struct {
 	GooGetExe  string
@@ -209,8 +213,10 @@ func PackageVersion(pkg string) (string, error) {
 		}
 		return "unknown", err
 	}
-	ver := regexp.MustCompile(`[\d\.\-]+@[\d]+`).Find(out.Stdout)
-	return string(ver), nil
+	if match := packageVersionRe.FindSubmatch(out.Stdout); len(match) > 1 {
+		return string(match[1]), nil
+	}
+	return "", nil
 }
 
 // Remove removes a Googet package.

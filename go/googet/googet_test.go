@@ -237,6 +237,91 @@ Installed packages matching "foo-tools":
 			in: helpers.ExecResult{
 				ExitErr: nil,
 				Stdout: []byte(`
+Installed packages matching "example-pkg":
+  example-pkg.x86_64 20261214.01.00-servers@1043943617
+`),
+				Stderr: []byte(""),
+			},
+			want:    "20261214.01.00-servers@1043943617",
+			wantErr: nil,
+		},
+		{
+			in: helpers.ExecResult{
+				ExitErr: nil,
+				Stdout: []byte(`
+Installed packages matching "foo-rc":
+  foo-rc.noarch 1.2.3-rc1+build4@5
+`),
+				Stderr: []byte(""),
+			},
+			want:    "1.2.3-rc1+build4@5",
+			wantErr: nil,
+		},
+		// Package name containing digits.
+		{
+			in: helpers.ExecResult{
+				ExitErr: nil,
+				Stdout: []byte(`
+Installed packages matching "python3-foo":
+  python3-foo.x86_64 3.11.2-1@7
+`),
+				Stderr: []byte(""),
+			},
+			want:    "3.11.2-1@7",
+			wantErr: nil,
+		},
+		// CRLF line endings.
+		{
+			in: helpers.ExecResult{
+				ExitErr: nil,
+				Stdout:  []byte("Installed packages matching \"foo\":\r\n  foo.x86_64 1.2.3-rc1@4\r\n"),
+				Stderr:  []byte(""),
+			},
+			want:    "1.2.3-rc1@4",
+			wantErr: nil,
+		},
+		// Empty prerelease.
+		{
+			in: helpers.ExecResult{
+				ExitErr: nil,
+				Stdout: []byte(`
+Installed packages matching "foo":
+  foo.x86_64 1.2.3-@4
+`),
+				Stderr: []byte(""),
+			},
+			want:    "",
+			wantErr: nil,
+		},
+		// Partial/non-token invalid versions.
+		{
+			in: helpers.ExecResult{
+				ExitErr: nil,
+				Stdout: []byte(`
+Installed packages matching "foo":
+  foo.x86_64 v1.2.3@4
+`),
+				Stderr: []byte(""),
+			},
+			want:    "",
+			wantErr: nil,
+		},
+		{
+			in: helpers.ExecResult{
+				ExitErr: nil,
+				Stdout: []byte(`
+Installed packages matching "foo":
+  foo.x86_64 1.2.3.rc1@5
+`),
+				Stderr: []byte(""),
+			},
+			want:    "",
+			wantErr: nil,
+		},
+		{
+			in: helpers.ExecResult{
+				ExitErr: nil,
+				Stdout: []byte(`
 Installed packages matching "missing":
 No package matching filter "missing" installed.
 `),
