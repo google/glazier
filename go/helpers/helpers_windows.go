@@ -18,12 +18,12 @@
 package helpers
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -36,17 +36,21 @@ import (
 )
 
 var (
-	moduser32            = windows.NewLazySystemDLL("user32.dll")
-	modkernel32          = windows.NewLazySystemDLL("kernel32.dll")
-	prodGetSystemMetrics = moduser32.NewProc("GetSystemMetrics")
-	prodSetWindowPos     = moduser32.NewProc("SetWindowPos")
-	prodGetConsoleWindow = modkernel32.NewProc("GetConsoleWindow")
-	prodGetParent        = moduser32.NewProc("GetParent")
+	moduser32               = windows.NewLazySystemDLL("user32.dll")
+	modkernel32             = windows.NewLazySystemDLL("kernel32.dll")
+	prodGetSystemMetrics    = moduser32.NewProc("GetSystemMetrics")
+	prodSetWindowPos        = moduser32.NewProc("SetWindowPos")
+	prodGetConsoleWindow    = modkernel32.NewProc("GetConsoleWindow")
+	prodGetParent           = moduser32.NewProc("GetParent")
+	procSendMessageTimeoutW = moduser32.NewProc("SendMessageTimeoutW")
 )
 
 var (
-	// Test helpers
-	fnProcessList = processList
+	// Test helpers.
+	fnProcessList            = processList
+	fnSetSysEnvReg           = setSysEnvRegistry
+	fnOpenSysEnvRegKey       = openSysEnvRegKey
+	fnCallSendMessageTimeout = callSendMessageTimeoutW
 )
 
 // processList returns the running processes from a Toolhelp32 snapshot.
@@ -142,9 +146,15 @@ const (
 	WM_SETTINGCHANGE = uintptr(0x001A)
 )
 
+const (
+	smtoAbortIfHung     = uintptr(0x0002)
+	envBroadcastTimeout = 5 * time.Second
+	sysEnvRegPath       = `System\CurrentControlSet\Control\Session Manager\Environment`
+)
+
 // GetSysEnv gets a system environment variable
 func GetSysEnv(key string) (string, error) {
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `System\CurrentControlSet\Control\Session Manager\Environment`, registry.READ)
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, sysEnvRegPath, registry.READ)
 	if err != nil {
 		return "", err
 	}
@@ -203,21 +213,87 @@ func RestartServiceWithVerify(name string, retryCount ...int) error {
 	return nil
 }
 
-// SetSysEnv sets a system environment variable
-func SetSysEnv(key, value string) error {
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `System\CurrentControlSet\Control\Session Manager\Environment`, registry.SET_VALUE)
+type sysEnvRegKey interface {
+	SetStringValue(name, value string) error
+	Close() error
+}
+
+func openSysEnvRegKey(k registry.Key, path string, access uint32) (sysEnvRegKey, error) {
+	return registry.OpenKey(k, path, access)
+}
+
+func setSysEnvRegistry(key, value string) error {
+	k, err := fnOpenSysEnvRegKey(registry.LOCAL_MACHINE, sysEnvRegPath, registry.SET_VALUE)
 	if err != nil {
-		return err
+		return fmt.Errorf("registry.OpenKey(%q): %w", sysEnvRegPath, err)
 	}
 	defer k.Close()
 	if err := k.SetStringValue(key, value); err != nil {
+		return fmt.Errorf("SetStringValue(%q): %w", key, err)
+	}
+	return nil
+}
+
+func callSendMessageTimeoutW(hwnd, msg, wParam uintptr, lParam *uint16, flags, timeoutMs uintptr, result *uintptr) (uintptr, error) {
+	// Resolve SendMessageTimeoutW explicitly so a missing export returns an
+	// error instead of panicking inside LazyProc.Call.
+	if err := procSendMessageTimeoutW.Find(); err != nil {
+		return 0, err
+	}
+	r, _, err := procSendMessageTimeoutW.Call(
+		hwnd,
+		msg,
+		wParam,
+		uintptr(unsafe.Pointer(lParam)),
+		flags,
+		timeoutMs,
+		uintptr(unsafe.Pointer(result)),
+	)
+	return r, err
+}
+
+func broadcastEnvChange(timeout time.Duration) error {
+	envPtr, err := windows.UTF16PtrFromString("Environment")
+	if err != nil {
+		return fmt.Errorf("windows.UTF16PtrFromString: %w", err)
+	}
+	var result uintptr
+	// SendMessageTimeoutW applies uTimeout per top-level window and aborts hung
+	// windows immediately via SMTO_ABORTIFHUNG.
+	r, err := fnCallSendMessageTimeout(
+		HWND_BROADCAST,
+		WM_SETTINGCHANGE,
+		0,
+		envPtr,
+		smtoAbortIfHung,
+		uintptr(timeout.Milliseconds()),
+		&result,
+	)
+	if r != 0 {
+		return nil
+	}
+	// SendMessageTimeoutW returns 0 on timeout (ERROR_TIMEOUT) and does not
+	// always call SetLastError on failure (Go's asmstdcall resets LastError to 0
+	// before the syscall, leaving ERROR_SUCCESS). Treat both defensively as
+	// non-fatal warnings so unresponsive windows cannot wedge callers.
+	if errors.Is(err, windows.ERROR_SUCCESS) || errors.Is(err, windows.ERROR_TIMEOUT) {
+		deck.Warningf("SendMessageTimeoutW(WM_SETTINGCHANGE) did not complete cleanly: %v", err)
+		return nil
+	}
+	return fmt.Errorf("SendMessageTimeoutW() failed: %w", err)
+}
+
+// SetSysEnv persists a system environment variable in HKLM (requiring
+// administrator privileges) and broadcasts a setting-change notification to
+// top-level windows. The broadcast uses a 5s per-window timeout and skips hung
+// windows: timeouts and incomplete broadcasts log a warning and return nil,
+// while unexpected broadcast errors are returned after HKLM persistence.
+func SetSysEnv(key, value string) error {
+	if err := fnSetSysEnvReg(key, value); err != nil {
 		return err
 	}
-
-	// refresh existing windows
-	r, _, err := syscall.NewLazyDLL("user32.dll").NewProc("SendMessageW").Call(HWND_BROADCAST, WM_SETTINGCHANGE, 0, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("ENVIRONMENT"))))
-	if r != 1 {
-		return fmt.Errorf("SendMessageW() exited with %q and error %v", r, err)
+	if err := broadcastEnvChange(envBroadcastTimeout); err != nil {
+		return fmt.Errorf("system environment persisted, but broadcast failed: %w", err)
 	}
 	return nil
 }
