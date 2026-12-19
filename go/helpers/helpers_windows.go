@@ -48,7 +48,6 @@ var (
 var (
 	// Test helpers.
 	fnProcessList            = processList
-	fnSetSysEnvReg           = setSysEnvRegistry
 	fnOpenSysEnvRegKey       = openSysEnvRegKey
 	fnCallSendMessageTimeout = callSendMessageTimeoutW
 )
@@ -289,7 +288,7 @@ func broadcastEnvChange(timeout time.Duration) error {
 // windows: timeouts and incomplete broadcasts log a warning and return nil,
 // while unexpected broadcast errors are returned after HKLM persistence.
 func SetSysEnv(key, value string) error {
-	if err := fnSetSysEnvReg(key, value); err != nil {
+	if err := setSysEnvRegistry(key, value); err != nil {
 		return err
 	}
 	if err := broadcastEnvChange(envBroadcastTimeout); err != nil {
