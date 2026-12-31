@@ -124,8 +124,8 @@ class MkDir(FileSystem):
       raise ActionError(
           f'Unable to determine desired path from {self._args}.') from e
     try:
-      file_util.CreateDirectories(path)
-    except file_util.Error as e:
+      os.makedirs(path, exist_ok=True)
+    except OSError as e:
       raise ActionError() from e
 
   def Validate(self):
