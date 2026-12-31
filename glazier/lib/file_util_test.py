@@ -60,6 +60,23 @@ class FileUtilTest(test_utils.GlazierTestCase):
 
     self.assertTrue(mock_makedirs.called)
 
+  def test_move_replaces_existing_file(self):
+    src = self.create_tempfile(content='new').full_path
+    dst = self.create_tempfile(content='original').full_path
+
+    file_util.Move(src, dst)
+
+    self.assert_file_contents(dst, 'new')
+    self.assert_path_does_not_exist(src)
+
+  def test_move_preserves_destination_when_source_is_missing(self):
+    dst = self.create_tempfile(content='original').full_path
+
+    with self.assert_raises_with_validation(file_util.FileMoveError):
+      file_util.Move(dst + '.tmp', dst)
+
+    self.assert_file_contents(dst, 'original')
+
   def test_remove(self):
     temp_file = self.create_tempfile(file_path='file.txt')
     file_util.Remove(temp_file)

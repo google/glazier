@@ -94,9 +94,7 @@ def CreateDirectories(path: str):
 
 
 def Move(src: str, dst: str):
-  """Move a file from src to dst.
-
-  Python's os.rename doesn't support overwrite on Windows.
+  """Move a file from src to dst, replacing any existing file.
 
   Args:
     src: The full file path to the source.
@@ -106,8 +104,8 @@ def Move(src: str, dst: str):
     Error: Failure moving the file.
   """
   try:
-    Remove(dst)
-    os.rename(src, dst)
+    # Keep the previous config or backup intact if the move fails.
+    os.replace(src, dst)
   except OSError as e:
     raise FileMoveError(src, dst) from e
 
