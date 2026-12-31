@@ -132,127 +132,6 @@ func TestExecuteTimeoutKillsChildProcessTree(t *testing.T) {
 	}
 }
 
-func TestSetSysEnv(t *testing.T) {
-	origReg := fnSetSysEnvReg
-	origCall := fnCallSendMessageTimeout
-	t.Cleanup(func() {
-		fnSetSysEnvReg = origReg
-		fnCallSendMessageTimeout = origCall
-	})
-
-	regErr := errors.New("registry write failed")
-	findErr := errors.New("SendMessageTimeoutW not found")
-
-	tests := []struct {
-		name          string
-		regErr        error
-		sendRet       uintptr
-		sendErr       error
-		wantBroadcast bool
-		wantErr       error
-	}{
-		{
-			name:          "success",
-			sendRet:       1,
-			sendErr:       windows.ERROR_SUCCESS,
-			wantBroadcast: true,
-		},
-		{
-			name:          "success_nonzero_ret_ignores_stale_errno",
-			sendRet:       2,
-			sendErr:       windows.ERROR_ACCESS_DENIED,
-			wantBroadcast: true,
-		},
-		{
-			name:          "registry_error_skips_broadcast",
-			regErr:        regErr,
-			wantBroadcast: false,
-			wantErr:       regErr,
-		},
-		{
-			name:          "broadcast_timeout_non_fatal",
-			sendRet:       0,
-			sendErr:       windows.ERROR_TIMEOUT,
-			wantBroadcast: true,
-		},
-		{
-			name:          "broadcast_zero_ret_error_success_non_fatal",
-			sendRet:       0,
-			sendErr:       windows.ERROR_SUCCESS,
-			wantBroadcast: true,
-		},
-		{
-			name:          "broadcast_proc_lookup_error_fails",
-			sendRet:       0,
-			sendErr:       findErr,
-			wantBroadcast: true,
-			wantErr:       findErr,
-		},
-		{
-			name:          "broadcast_unexpected_error_fails",
-			sendRet:       0,
-			sendErr:       windows.ERROR_ACCESS_DENIED,
-			wantBroadcast: true,
-			wantErr:       windows.ERROR_ACCESS_DENIED,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var gotKey, gotVal string
-			broadcastCalled := false
-
-			fnSetSysEnvReg = func(key, value string) error {
-				gotKey = key
-				gotVal = value
-				return tt.regErr
-			}
-			fnCallSendMessageTimeout = func(hwnd, msg, wParam uintptr, lParam *uint16, flags, timeoutMs uintptr, result *uintptr) (uintptr, error) {
-				broadcastCalled = true
-				if hwnd != HWND_BROADCAST {
-					t.Errorf("hwnd = %#x, want %#x", hwnd, HWND_BROADCAST)
-				}
-				if msg != WM_SETTINGCHANGE {
-					t.Errorf("msg = %#x, want %#x", msg, WM_SETTINGCHANGE)
-				}
-				if wParam != 0 {
-					t.Errorf("wParam = %d, want 0", wParam)
-				}
-				if got := windows.UTF16PtrToString(lParam); got != "Environment" {
-					t.Errorf("lParam = %q, want %q", got, "Environment")
-				}
-				if flags != smtoAbortIfHung {
-					t.Errorf("flags = %#x, want %#x", flags, smtoAbortIfHung)
-				}
-				if timeoutMs != 5000 {
-					t.Errorf("timeoutMs = %d, want 5000", timeoutMs)
-				}
-				if result == nil {
-					t.Error("result pointer is nil")
-				}
-				return tt.sendRet, tt.sendErr
-			}
-
-			err := SetSysEnv("Path", `C:\Windows\System32`)
-			if gotKey != "Path" || gotVal != `C:\Windows\System32` {
-				t.Errorf("fnSetSysEnvReg(%q, %q), want (%q, %q)", gotKey, gotVal, "Path", `C:\Windows\System32`)
-			}
-			if broadcastCalled != tt.wantBroadcast {
-				t.Errorf("broadcastCalled = %v, want %v", broadcastCalled, tt.wantBroadcast)
-			}
-			if !errors.Is(err, tt.wantErr) {
-				t.Errorf("SetSysEnv() error = %v, want %v", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func TestBroadcastEnvChangeSmoke(t *testing.T) {
-	if err := broadcastEnvChange(time.Second); err != nil {
-		t.Fatalf("broadcastEnvChange(1s) failed: %v", err)
-	}
-}
-
 type fakeSysEnvRegKey struct {
 	setErr error
 	gotKey string
@@ -271,87 +150,268 @@ func (f *fakeSysEnvRegKey) Close() error {
 	return nil
 }
 
-func TestSetSysEnvRegistry(t *testing.T) {
+func restoreSetSysEnvHooks(t *testing.T) {
+	t.Helper()
 	origOpen := fnOpenSysEnvRegKey
+	origCall := fnCallSendMessageTimeout
 	t.Cleanup(func() {
 		fnOpenSysEnvRegKey = origOpen
+		fnCallSendMessageTimeout = origCall
 	})
+}
+
+func TestSetSysEnvSuccess(t *testing.T) {
+	restoreSetSysEnvHooks(t)
+
+	const wantRegPath = `System\CurrentControlSet\Control\Session Manager\Environment`
 
 	tests := []struct {
-		name        string
-		openErr     error
-		setErr      error
-		wantErr     error
-		wantSubstrs []string
-		wantClosed  bool
+		name    string
+		sendRet uintptr
+		sendErr error
 	}{
 		{
-			name:       "success",
-			wantClosed: true,
+			name:    "success",
+			sendRet: 1,
+			sendErr: windows.ERROR_SUCCESS,
 		},
 		{
-			name:        "open_error",
-			openErr:     windows.ERROR_ACCESS_DENIED,
-			wantErr:     windows.ERROR_ACCESS_DENIED,
-			wantSubstrs: []string{"OpenKey", fmt.Sprintf("%q", sysEnvRegPath)},
-			wantClosed:  false,
+			name:    "success_nonzero_ret_ignores_stale_errno",
+			sendRet: 2,
+			sendErr: windows.ERROR_ACCESS_DENIED,
 		},
 		{
-			name:        "set_error",
-			setErr:      windows.ERROR_ACCESS_DENIED,
-			wantErr:     windows.ERROR_ACCESS_DENIED,
-			wantSubstrs: []string{"SetStringValue", fmt.Sprintf("%q", "Path")},
-			wantClosed:  true,
+			name:    "broadcast_timeout_non_fatal",
+			sendRet: 0,
+			sendErr: windows.ERROR_TIMEOUT,
+		},
+		{
+			name:    "broadcast_zero_ret_error_success_non_fatal",
+			sendRet: 0,
+			sendErr: windows.ERROR_SUCCESS,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fakeKey := &fakeSysEnvRegKey{setErr: tt.setErr}
+			fakeKey := &fakeSysEnvRegKey{}
 			var gotRoot registry.Key
 			var gotPath string
 			var gotAccess uint32
+			broadcastCalled := false
 
 			fnOpenSysEnvRegKey = func(k registry.Key, path string, access uint32) (sysEnvRegKey, error) {
 				gotRoot = k
 				gotPath = path
 				gotAccess = access
-				if tt.openErr != nil {
-					return nil, tt.openErr
-				}
 				return fakeKey, nil
 			}
+			fnCallSendMessageTimeout = func(hwnd, msg, wParam uintptr, lParam *uint16, flags, timeoutMs uintptr, result *uintptr) (uintptr, error) {
+				broadcastCalled = true
+				if hwnd != HWND_BROADCAST {
+					t.Errorf("hwnd = %#x, want %#x", hwnd, HWND_BROADCAST)
+				}
+				if msg != WM_SETTINGCHANGE {
+					t.Errorf("msg = %#x, want %#x", msg, WM_SETTINGCHANGE)
+				}
+				if wParam != 0 {
+					t.Errorf("wParam = %d, want 0", wParam)
+				}
+				if got := windows.UTF16PtrToString(lParam); got != "Environment" {
+					t.Errorf("lParam = %q, want %q", got, "Environment")
+				}
+				if flags != uintptr(0x0002) {
+					t.Errorf("flags = %#x, want %#x", flags, uintptr(0x0002))
+				}
+				if timeoutMs != 5000 {
+					t.Errorf("timeoutMs = %d, want 5000", timeoutMs)
+				}
+				if result == nil {
+					t.Error("result pointer is nil")
+				}
+				return tt.sendRet, tt.sendErr
+			}
 
-			err := setSysEnvRegistry("Path", `C:\Windows\System32`)
+			if err := SetSysEnv("Path", `C:\Windows\System32`); err != nil {
+				t.Fatalf("SetSysEnv() unexpected error: %v", err)
+			}
 			if gotRoot != registry.LOCAL_MACHINE {
 				t.Errorf("registry root = %v, want %v", gotRoot, registry.LOCAL_MACHINE)
 			}
-			if gotPath != sysEnvRegPath {
-				t.Errorf("registry path = %q, want %q", gotPath, sysEnvRegPath)
+			if gotPath != wantRegPath {
+				t.Errorf("registry path = %q, want %q", gotPath, wantRegPath)
 			}
 			if gotAccess != registry.SET_VALUE {
 				t.Errorf("registry access = %#x, want %#x", gotAccess, registry.SET_VALUE)
 			}
-			if !errors.Is(err, tt.wantErr) {
-				t.Errorf("setSysEnvRegistry() error = %v, want %v", err, tt.wantErr)
-			}
-			if tt.wantErr != nil {
-				var errno windows.Errno
-				if !errors.As(err, &errno) || errno != windows.ERROR_ACCESS_DENIED {
-					t.Errorf("errors.As(err, &errno) = %v, want %v", errno, windows.ERROR_ACCESS_DENIED)
-				}
-				for _, sub := range tt.wantSubstrs {
-					if !strings.Contains(err.Error(), sub) {
-						t.Errorf("setSysEnvRegistry() error = %q, want substring %q", err.Error(), sub)
-					}
-				}
-			}
-			if tt.openErr == nil && (fakeKey.gotKey != "Path" || fakeKey.gotVal != `C:\Windows\System32`) {
+			if fakeKey.gotKey != "Path" || fakeKey.gotVal != `C:\Windows\System32` {
 				t.Errorf("SetStringValue(%q, %q), want (%q, %q)", fakeKey.gotKey, fakeKey.gotVal, "Path", `C:\Windows\System32`)
 			}
-			if fakeKey.closed != tt.wantClosed {
-				t.Errorf("fakeKey.closed = %v, want %v", fakeKey.closed, tt.wantClosed)
+			if !fakeKey.closed {
+				t.Error("registry key was not closed")
+			}
+			if !broadcastCalled {
+				t.Error("broadcast was not called")
 			}
 		})
+	}
+}
+
+func TestSetSysEnvRegistryOpenError(t *testing.T) {
+	restoreSetSysEnvHooks(t)
+
+	const wantRegPath = `System\CurrentControlSet\Control\Session Manager\Environment`
+	var gotRoot registry.Key
+	var gotPath string
+	var gotAccess uint32
+	broadcastCalled := false
+
+	fnOpenSysEnvRegKey = func(k registry.Key, path string, access uint32) (sysEnvRegKey, error) {
+		gotRoot = k
+		gotPath = path
+		gotAccess = access
+		return nil, windows.ERROR_ACCESS_DENIED
+	}
+	fnCallSendMessageTimeout = func(hwnd, msg, wParam uintptr, lParam *uint16, flags, timeoutMs uintptr, result *uintptr) (uintptr, error) {
+		broadcastCalled = true
+		return 1, windows.ERROR_SUCCESS
+	}
+
+	err := SetSysEnv("Path", `C:\Windows\System32`)
+	if gotRoot != registry.LOCAL_MACHINE {
+		t.Errorf("registry root = %v, want %v", gotRoot, registry.LOCAL_MACHINE)
+	}
+	if gotPath != wantRegPath {
+		t.Errorf("registry path = %q, want %q", gotPath, wantRegPath)
+	}
+	if gotAccess != registry.SET_VALUE {
+		t.Errorf("registry access = %#x, want %#x", gotAccess, registry.SET_VALUE)
+	}
+	if broadcastCalled {
+		t.Error("broadcast was called despite registry open error")
+	}
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("SetSysEnv() error = %v, want %v", err, windows.ERROR_ACCESS_DENIED)
+	}
+	var errno windows.Errno
+	if !errors.As(err, &errno) || errno != windows.ERROR_ACCESS_DENIED {
+		t.Errorf("errors.As(err, &errno) = %v, want %v", errno, windows.ERROR_ACCESS_DENIED)
+	}
+	if !strings.Contains(err.Error(), "OpenKey") {
+		t.Errorf("SetSysEnv() error = %q, want substring %q", err.Error(), "OpenKey")
+	}
+	wantPathSubstr := fmt.Sprintf("%q", wantRegPath)
+	if !strings.Contains(err.Error(), wantPathSubstr) {
+		t.Errorf("SetSysEnv() error = %q, want substring %q", err.Error(), wantPathSubstr)
+	}
+}
+
+func TestSetSysEnvRegistryWriteError(t *testing.T) {
+	restoreSetSysEnvHooks(t)
+
+	const wantRegPath = `System\CurrentControlSet\Control\Session Manager\Environment`
+	fakeKey := &fakeSysEnvRegKey{setErr: windows.ERROR_WRITE_PROTECT}
+	var gotRoot registry.Key
+	var gotPath string
+	var gotAccess uint32
+	broadcastCalled := false
+
+	fnOpenSysEnvRegKey = func(k registry.Key, path string, access uint32) (sysEnvRegKey, error) {
+		gotRoot = k
+		gotPath = path
+		gotAccess = access
+		return fakeKey, nil
+	}
+	fnCallSendMessageTimeout = func(hwnd, msg, wParam uintptr, lParam *uint16, flags, timeoutMs uintptr, result *uintptr) (uintptr, error) {
+		broadcastCalled = true
+		return 1, windows.ERROR_SUCCESS
+	}
+
+	err := SetSysEnv("Path", `C:\Windows\System32`)
+	if gotRoot != registry.LOCAL_MACHINE {
+		t.Errorf("registry root = %v, want %v", gotRoot, registry.LOCAL_MACHINE)
+	}
+	if gotPath != wantRegPath {
+		t.Errorf("registry path = %q, want %q", gotPath, wantRegPath)
+	}
+	if gotAccess != registry.SET_VALUE {
+		t.Errorf("registry access = %#x, want %#x", gotAccess, registry.SET_VALUE)
+	}
+	if fakeKey.gotKey != "Path" || fakeKey.gotVal != `C:\Windows\System32` {
+		t.Errorf("SetStringValue(%q, %q), want (%q, %q)", fakeKey.gotKey, fakeKey.gotVal, "Path", `C:\Windows\System32`)
+	}
+	if !fakeKey.closed {
+		t.Error("registry key was not closed")
+	}
+	if broadcastCalled {
+		t.Error("broadcast was called despite registry write error")
+	}
+	if !errors.Is(err, windows.ERROR_WRITE_PROTECT) {
+		t.Fatalf("SetSysEnv() error = %v, want %v", err, windows.ERROR_WRITE_PROTECT)
+	}
+	var errno windows.Errno
+	if !errors.As(err, &errno) || errno != windows.ERROR_WRITE_PROTECT {
+		t.Errorf("errors.As(err, &errno) = %v, want %v", errno, windows.ERROR_WRITE_PROTECT)
+	}
+	if !strings.Contains(err.Error(), "SetStringValue") {
+		t.Errorf("SetSysEnv() error = %q, want substring %q", err.Error(), "SetStringValue")
+	}
+	if !strings.Contains(err.Error(), `"Path"`) {
+		t.Errorf("SetSysEnv() error = %q, want substring %q", err.Error(), `"Path"`)
+	}
+}
+
+func TestSetSysEnvBroadcastError(t *testing.T) {
+	restoreSetSysEnvHooks(t)
+
+	findErr := errors.New("SendMessageTimeoutW not found")
+
+	tests := []struct {
+		name    string
+		sendErr error
+	}{
+		{
+			name:    "proc_lookup_error",
+			sendErr: findErr,
+		},
+		{
+			name:    "unexpected_win32_error",
+			sendErr: windows.ERROR_ACCESS_DENIED,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeKey := &fakeSysEnvRegKey{}
+			broadcastCalled := false
+
+			fnOpenSysEnvRegKey = func(k registry.Key, path string, access uint32) (sysEnvRegKey, error) {
+				return fakeKey, nil
+			}
+			fnCallSendMessageTimeout = func(hwnd, msg, wParam uintptr, lParam *uint16, flags, timeoutMs uintptr, result *uintptr) (uintptr, error) {
+				broadcastCalled = true
+				return 0, tt.sendErr
+			}
+
+			err := SetSysEnv("Path", `C:\Windows\System32`)
+			if fakeKey.gotKey != "Path" || fakeKey.gotVal != `C:\Windows\System32` {
+				t.Errorf("SetStringValue(%q, %q), want (%q, %q)", fakeKey.gotKey, fakeKey.gotVal, "Path", `C:\Windows\System32`)
+			}
+			if !fakeKey.closed {
+				t.Error("registry key was not closed")
+			}
+			if !broadcastCalled {
+				t.Error("broadcast was not called")
+			}
+			if !errors.Is(err, tt.sendErr) {
+				t.Errorf("SetSysEnv() error = %v, want %v", err, tt.sendErr)
+			}
+		})
+	}
+}
+
+func TestSendMessageTimeoutWProcAvailable(t *testing.T) {
+	if err := procSendMessageTimeoutW.Find(); err != nil {
+		t.Fatalf("procSendMessageTimeoutW.Find() failed: %v", err)
 	}
 }
