@@ -217,21 +217,23 @@ class CopyFileTest(test_utils.GlazierTestCase):
 
 class MkDirTest(test_utils.GlazierTestCase):
 
-  @mock.patch.object(file_util, 'CreateDirectories', autospec=True)
-  @mock.patch('glazier.lib.buildinfo.BuildInfo', autospec=True)
-  def test_success(self, mock_buildinfo, mock_createdirectories):
+  def test_success(self):
+    root = self.create_tempdir().full_path
+    path = os.path.join(root, 'subdir1', 'subdir2')
+    action = file_system.MkDir([path], None)
+    action.Run()
+    self.assertTrue(os.path.isdir(path))
+    action.Run()
+    self.assertTrue(os.path.isdir(path))
 
-    file_system.MkDir(['/stage/subdir1/subdir2'], mock_buildinfo).Run()
-    mock_createdirectories.assert_called_with('/stage/subdir1/subdir2')
-
-    # bad path
-    mock_createdirectories.side_effect = file_util.Error('error')
+  def test_existing_file_and_missing_args(self):
+    root = self.create_tempdir()
+    root.create_file(file_path='occupied', content='file')
     with self.assert_raises_with_validation(file_system.ActionError):
-      file_system.MkDir([r'/stage/file1.txt'], mock_buildinfo).Run()
+      file_system.MkDir([os.path.join(root.full_path, 'occupied')], None).Run()
 
-    # bad args
     with self.assert_raises_with_validation(file_system.ActionError):
-      file_system.MkDir([], mock_buildinfo).Run()
+      file_system.MkDir([], None).Run()
 
   @parameterized.named_parameters(
       ('_invalid_type_1', 'String', None),
